@@ -10,6 +10,11 @@ import os
 import sys
 import logging
 import time
+import smtplib
+import socket
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+from datetime import datetime
 
 load_dotenv()
 
@@ -19,26 +24,40 @@ KNOWHUB_COLLECTION_URI = "collections.export_all"
 KNOWHUB_FILE_OPERATIONS_INFO_URI = "fileOperations.info"
 KNOWHUB_FILE_OPERATIONS_REDIRECT_URI = "fileOperations.redirect"
 
+# SMTP Configuration
+SMTP_HOST = os.getenv("SMTP_HOST", "smtp.office365.com")
+SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
+SMTP_USER = os.getenv("SMTP_USER", "noreply@mastechdigital.com")
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
+SMTP_FROM = os.getenv("SMTP_FROM", SMTP_USER)
+SMTP_TO = os.getenv("SMTP_TO", "ashutosh.p@mastechdigital.com")
+
 LOG_FORMAT = "%(asctime)s - %(levelname)s - %(message)s"
 LOG_DATE_FORMAT = "%d-%b-%y %H:%M:%S"
 
-API_TIMEOUT=30
-POLL_INTERVAL=5
-MAX_POLL_ATTEMPTS=120
+API_TIMEOUT = 30
+POLL_INTERVAL = 5
+MAX_POLL_ATTEMPTS = 120
 
 
-logging.basicConfig(level=logging.INFO,
-                    format=LOG_FORMAT,
-                    datefmt=LOG_DATE_FORMAT)
+logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, datefmt=LOG_DATE_FORMAT)
+
 
 def validate_environment_variables():
-    if KNOWHUB_API_BASE_URL is None:
-        logging.error("Knowhub base API url is missing. Please check your environment variables.")
+    required_vars = {
+        "KNOWHUB_API_BASE_URL": KNOWHUB_API_BASE_URL,
+        "KNOWHUB_API_KEY": KNOWHUB_API_KEY,
+        "SMTP_HOST": SMTP_HOST,
+        "SMTP_USER": SMTP_USER,
+        "SMTP_PASSWORD": SMTP_PASSWORD,
+        "SMTP_TO": SMTP_TO,
+    }
+
+    missing = [key for key, value in required_vars.items() if not value]
+    if missing:
+        logging.error(f"Missing required environment variables: {', '.join(missing)}")
         sys.exit(1)
 
-    if KNOWHUB_API_KEY is None:
-        logging.error("API key not found in env. Please check your environment variables.")
-        sys.exit(1)
 
 def initiate_backup():
     """Initiate the backup export and return the file operation ID."""
@@ -52,24 +71,21 @@ def initiate_backup():
             json={"format": "json"},
             timeout=API_TIMEOUT,
         )
-    except requests.exceptions.RequestException as e:
-        logging.error(f"Failed to initiate backup: {str(e)}")
-        sys.exit(1)
+        response.raise_for_status()
 
-    if response.status_code == 200:
         logging.info("Backup initiated successfully.")
-        response_data = response.json()
-        file_operation_id = response_data.get("data", {}).get("fileOperation", {}).get("id")
-        
+        file_operation_id = (
+            response.json().get("data", {}).get("fileOperation", {}).get("id")
+        )
+
         if not file_operation_id:
-            logging.error("Failed to extract file operation ID from response.")
-            sys.exit(1)
-        
+            raise ValueError("Failed to extract file operation ID from response.")
+
         logging.info(f"File operation ID: {file_operation_id}")
         return file_operation_id
-    else:
-        logging.error(f"Failed to initiate backup. Status code: {response.status_code}")
-        logging.error(response.text)
+
+    except Exception as e:
+        logging.error(f"Failed to initiate backup: {str(e)}")
         sys.exit(1)
 
 
@@ -85,49 +101,46 @@ def check_export_status(file_operation_id):
             json={"id": file_operation_id},
             timeout=API_TIMEOUT,
         )
-    except requests.exceptions.RequestException as e:
+        response.raise_for_status()
+        return response.json().get("data", {})
+    except Exception as e:
         logging.error(f"Failed to check export status: {str(e)}")
-        return None
-
-    if response.status_code == 200:
-        response_data = response.json()
-        return response_data.get("data", {})
-    else:
-        logging.error(f"Failed to check export status. Status code: {response.status_code}")
         return None
 
 
 def wait_for_export_completion(file_operation_id):
     """Poll the export status until it's complete or fails."""
     logging.info("Waiting for export to complete...")
-    
+
     for attempt in range(MAX_POLL_ATTEMPTS):
         status_data = check_export_status(file_operation_id)
-        
+
         if status_data is None:
-            logging.warning(f"Failed to get status on attempt {attempt + 1}. Retrying...")
+            logging.warning(
+                f"Failed to get status on attempt {attempt + 1}. Retrying..."
+            )
             time.sleep(POLL_INTERVAL)
             continue
-        
+
         state = status_data.get("state")
-        file_name = status_data.get("name")
-        size = status_data.get("size")
+        size = status_data.get("size", 0)
         error = status_data.get("error")
-        
+
         logging.info(f"Export state: {state} | Size: {size} bytes")
-        
+
         if state == "complete":
-            logging.info(f"Export completed successfully! File: {file_name}")
-            return True
+            logging.info(f"Export completed successfully!")
+            return status_data
         elif state == "error" or error:
             logging.error(f"Export failed with error: {error}")
-            return False
-        
-        # Still processing, wait before next poll
+            return None
+
         time.sleep(POLL_INTERVAL)
-    
-    logging.error(f"Export did not complete within the maximum time limit ({MAX_POLL_ATTEMPTS * POLL_INTERVAL} seconds).")
-    return False
+
+    logging.error(
+        f"Export timed out after {MAX_POLL_ATTEMPTS * POLL_INTERVAL} seconds."
+    )
+    return None
 
 
 def download_export(file_operation_id, output_dir="exports"):
@@ -144,54 +157,131 @@ def download_export(file_operation_id, output_dir="exports"):
             allow_redirects=True,
             stream=True,
         )
-    except requests.exceptions.RequestException as e:
-        logging.error(f"Failed to download export: {str(e)}")
-        return False
+        response.raise_for_status()
 
-    if response.status_code == 200:
-        # Create output directory if it doesn't exist
         os.makedirs(output_dir, exist_ok=True)
-        
-        # Extract filename from Content-Disposition header or use a default
-        filename = "export.json.zip"
-        if "Content-Disposition" in response.headers:
-            content_disposition = response.headers["Content-Disposition"]
-            if "filename=" in content_disposition:
-                filename = content_disposition.split("filename=")[1].strip('"')
-        
-        timestamp = int(time.time())
-        output_path = os.path.join(output_dir, f"{timestamp}_{filename}")
-        # Download the file
+
+        # Use simple timestamped filename
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"knowhub_export_{timestamp}.json.zip"
+        output_path = os.path.join(output_dir, filename)
+
         logging.info(f"Downloading export to: {output_path}")
         with open(output_path, "wb") as f:
             for chunk in response.iter_content(chunk_size=8192):
                 if chunk:
                     f.write(chunk)
-        
+
         file_size = os.path.getsize(output_path)
         logging.info(f"Download completed! File size: {file_size} bytes")
+        return output_path, file_size
+
+    except Exception as e:
+        logging.error(f"Failed to download export: {str(e)}")
+        return None, 0
+
+
+def send_email_notification(subject, body):
+    """Send email notification via SMTP."""
+    try:
+        msg = MIMEMultipart()
+        msg["From"] = SMTP_FROM
+        msg["To"] = SMTP_TO
+        msg["Subject"] = subject
+        msg.attach(MIMEText(body, "html"))
+
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
+            server.starttls()
+            server.login(SMTP_USER, SMTP_PASSWORD)
+            server.send_message(msg)
+
+        logging.info(f"Email notification sent to {SMTP_TO}")
         return True
-    else:
-        logging.error(f"Failed to download export. Status code: {response.status_code}")
-        logging.error(response.text)
+    except Exception as e:
+        logging.error(f"Failed to send email notification: {str(e)}")
         return False
+
+
+def format_size(bytes_size):
+    """Format bytes to human-readable size."""
+    for unit in ["B", "KB", "MB", "GB"]:
+        if bytes_size < 1024.0:
+            return f"{bytes_size:.2f} {unit}"
+        bytes_size /= 1024.0
+    return f"{bytes_size:.2f} TB"
 
 
 def main():
     """Main execution flow."""
+    start_time = datetime.now()
     validate_environment_variables()
-    
+
+    # Initiate backup
     file_operation_id = initiate_backup()
-    
-    if not wait_for_export_completion(file_operation_id):
-        logging.error("Export process failed or timed out.")
+
+    # Wait for completion
+    status_data = wait_for_export_completion(file_operation_id)
+    if not status_data:
+        send_email_notification(
+            "❌ Knowhub Backup Failed",
+            f"<h2>Backup Failed</h2>"
+            f"<p><strong>Time:</strong> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>"
+            f"<p><strong>Reason:</strong> Export process failed or timed out</p>",
+        )
         sys.exit(1)
-    
-    if download_export(file_operation_id):
-        logging.info("Backup process completed successfully!")
-    else:
-        logging.error("Failed to download the export file.")
+
+    # Download export
+    output_path, file_size = download_export(file_operation_id)
+    if not output_path:
+        send_email_notification(
+            "❌ Knowhub Backup Failed",
+            f"<h2>Backup Failed</h2>"
+            f"<p><strong>Time:</strong> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>"
+            f"<p><strong>Reason:</strong> Failed to download export file</p>",
+        )
         sys.exit(1)
+
+    # Calculate duration
+    duration = datetime.now() - start_time
+    duration_str = str(duration).split(".")[0]  # Remove microseconds
+
+    # Send success notification
+    email_body = f"""
+    <h2>✅ Knowhub Backup Completed Successfully</h2>
+    <table style="border-collapse: collapse; width: 100%;">
+        <tr>
+            <td style="padding: 8px; border: 1px solid #ddd;"><strong>Backup Time:</strong></td>
+            <td style="padding: 8px; border: 1px solid #ddd;">{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</td>
+        </tr>
+        <tr>
+            <td style="padding: 8px; border: 1px solid #ddd;"><strong>Duration:</strong></td>
+            <td style="padding: 8px; border: 1px solid #ddd;">{duration_str}</td>
+        </tr>
+        <tr>
+            <td style="padding: 8px; border: 1px solid #ddd;"><strong>File Name:</strong></td>
+            <td style="padding: 8px; border: 1px solid #ddd;">{os.path.basename(output_path)}</td>
+        </tr>
+        <tr>
+            <td style="padding: 8px; border: 1px solid #ddd;"><strong>File Size:</strong></td>
+            <td style="padding: 8px; border: 1px solid #ddd;">{format_size(file_size)}</td>
+        </tr>
+        <tr>
+            <td style="padding: 8px; border: 1px solid #ddd;"><strong>Host:</strong></td>
+            <td style="padding: 8px; border: 1px solid #ddd;">{socket.gethostname()}</td>
+        </tr>
+        <tr>
+            <td style="padding: 8px; border: 1px solid #ddd;"><strong>Location:</strong></td>
+            <td style="padding: 8px; border: 1px solid #ddd;">{os.path.abspath(output_path)}</td>
+        </tr>
+        <tr>
+            <td style="padding: 8px; border: 1px solid #ddd;"><strong>Operation ID:</strong></td>
+            <td style="padding: 8px; border: 1px solid #ddd;">{file_operation_id}</td>
+        </tr>
+    </table>
+    """
+
+    send_email_notification("✅ Knowhub Backup Completed", email_body)
+    logging.info("Backup process completed successfully!")
 
 
 if __name__ == "__main__":
